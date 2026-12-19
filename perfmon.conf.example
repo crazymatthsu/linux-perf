@@ -36,6 +36,35 @@ web_port = 8080
 web_auth =
 
 ; ---------------------------------------------------------------------------
+; Remote access (ops API) for Claude Code (MCP at /mcp) and scripts (REST at
+; /api/ops/tools), served by `./perfmon.sh web` on web_port. Off by default.
+; Setup: ./perfmon.sh ops-token, set enabled = yes, restart web, ./perfmon.sh ops-info
+; ---------------------------------------------------------------------------
+[ops]
+enabled = no
+; bearer token file (created by ./perfmon.sh ops-token, chmod 600), or $PERFMON_OPS_TOKEN
+token_file = ops.token
+; host folders whose files may be listed / tailed / read / grepped
+log_paths = /logs
+; folders readable inside containers (fixed read-only find/tail/grep via exec); empty = off
+container_log_paths = /logs, /var/log
+; container CLI for the tools and the proxy (default: docker_cmd above)
+container_cmd =
+; podman subcommands the proxy may run. The default is read-only:
+;   ps, logs, inspect, stats, top, port, images, image ls, image inspect, version, info,
+;   pod ps, pod inspect, pod stats, volume ls, volume inspect, network ls, network inspect, system df
+;podman_allow =
+; state-changing subcommands to allow as well, e.g. restart, stop, start
+; (careful: exec = arbitrary commands in containers; run -v /:/host = root on the host)
+podman_allow_extra =
+; per-command timeout (seconds) and output cap (KB)
+command_timeout = 60
+max_output_kb = 1024
+; HTTPS for the dashboard and the ops API (PEM files); recommended unless you use an SSH tunnel
+tls_cert =
+tls_key =
+
+; ---------------------------------------------------------------------------
 ; Targets: which processes to chart. Every option is a regular expression.
 ;   container = matched against the container name (search). Omit both
 ;               container and image to match processes on the host itself.

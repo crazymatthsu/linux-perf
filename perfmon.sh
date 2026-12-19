@@ -235,6 +235,10 @@ Viewing
   $0 summary [RUN]                avg / p95 / max per process and container
   $0 report [RUN] [--resample 10s]  self-contained HTML report
 
+Remote access (Claude Code via MCP, scripts via REST) - see README "Remote access"
+  $0 ops-token [--rotate]         create the bearer token, then set  enabled = yes  in [ops]
+  $0 ops-info                     show settings and the exact "claude mcp add" command
+
 Foreground / advanced
   $0 record [-n NAME] [-i SECS] [-d DURATION]
   $0 serve [--bind ADDR] [--port N] [--auth user:pass]
@@ -256,7 +260,7 @@ case "$cmd" in
   web-stop) cmd_web_stop ;;
   wrap)     cmd_wrap "$@" ;;
   discover) warn_root discover; pm discover "$@" ;;
-  mark|list|summary|report|record|serve) pm "$cmd" "$@" ;;
+  mark|list|summary|report|record|serve|ops-token|ops-info) pm "$cmd" "$@" ;;
   help|-h|--help) usage ;;
   *) echo "unknown command: $cmd" >&2; usage; exit 2 ;;
 esac

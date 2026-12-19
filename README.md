@@ -16,6 +16,10 @@ desktop**, or open a single self-contained HTML report afterwards.
 * **Container and process view.** Container rows match `docker stats`. Process
   rows add RSS, threads and FDs, so you can tell which process inside a
   container is responsible.
+* **Remote access for Claude Code.** An optional, token-protected MCP
+  endpoint (plus REST) lets Claude Code on your desktop read metrics, tail and
+  grep logs, and run allow-listed `podman` commands on the box
+  ([section 5](#5-remote-access-claude-code-mcp-and-scripts-rest)).
 * **Disk space for `/logs` and `/apps` by default** (configurable). For each
   folder: the filesystem it's on, like `df`, and the folder's own size, like
   `du`, with a growth rate and a time-to-full estimate.
@@ -280,7 +284,113 @@ Using the charts:
 * **Download report** saves a single HTML file containing all data. It opens
   offline in any browser and can be emailed or attached to a ticket.
 
-## 5. What is recorded
+## 5. Remote access: Claude Code (MCP) and scripts (REST)
+
+The dashboard server can also expose a token-protected **ops API**. With it,
+Claude Code on your Windows desktop (or any script) can work with the Linux
+box directly: ask about the metrics, read, tail, grep and follow log files
+and container logs, and run allow-listed `podman` commands. The API is off
+by default.
+
+**1. Turn it on, on the Linux box:**
+
+```bash
+./perfmon.sh ops-token            # creates ops.token (chmod 600) next to perfmon.conf
+vi perfmon.conf                   # in [ops]: enabled = yes, and check log_paths
+./perfmon.sh web-stop; ./perfmon.sh web
+./perfmon.sh ops-info             # prints settings and the exact command for step 2 (includes the token)
+```
+
+```ini
+[ops]
+enabled = yes
+log_paths = /logs, /apps/deephaven/logs   ; host folders the file tools may read
+container_log_paths = /logs, /var/log     ; folders readable *inside* containers (empty = off)
+podman_allow_extra = restart              ; state-changing subcommands you want to allow
+```
+
+**2. Connect Claude Code on Windows** (PowerShell or cmd):
+
+```powershell
+claude mcp add --transport http perfmon http://loadbox:8080/mcp --header "Authorization: Bearer <token>"
+claude mcp list          # perfmon: http://loadbox:8080/mcp (HTTP) - ✓ Connected
+```
+
+Plain HTTP sends the token unencrypted, so on a network you don't fully
+trust use one of these:
+
+* **SSH tunnel** (no extra port, uses the OpenSSH client built into
+  Windows): keep `ssh -N -L 8080:localhost:8080 user@loadbox` running and add
+  the server as `http://localhost:8080/mcp`. You can also set
+  `web_bind = 127.0.0.1` so the port is reachable only through the tunnel.
+* **TLS:** set `tls_cert` / `tls_key` in `[ops]` (PEM files) and use
+  `https://…/mcp`. This also covers the dashboard. For a self-signed or
+  internal-CA certificate, let Claude Code trust it:
+  `setx NODE_EXTRA_CA_CERTS C:\certs\perfmon-ca.pem`, then restart Claude Code.
+
+**3. Ask in plain language**, for example:
+
+* *"What are deephaven's CPU and heap doing right now?"* → `perfmon_status`
+* *"Show the last 100 ERROR lines from the amps container"* → `container_logs`
+* *"Search /logs, including rotated .gz files, for OutOfMemoryError"* → `grep_log_files`
+* *"Restart amps and watch its log until it says 'started'"* → `podman` restart, then `container_logs` with `since`
+* *"Mark 'ramp to 1000 users' on the charts"* → `perfmon_mark`
+
+| tool | what it does |
+|---|---|
+| `perfmon_status`, `perfmon_runs`, `perfmon_summary`, `perfmon_mark` | latest sample, recordings, avg/p95/max of a run, add a marker to the live run |
+| `list_containers`, `container_logs`, `inspect_container`, `container_stats`, `container_top` | container list, stdout/stderr with tail / `since` / grep, key facts (state, health, restarts, OOM, mounts, limits), live stats, processes |
+| `list_log_files`, `tail_log_file`, `read_log_file`, `grep_log_files` | find, tail, page through or follow (`next_offset` + `wait_seconds`), and search (regex, context, `.gz`) log files, on the host or inside a container (`container` argument) |
+| `podman` | `podman <subcommand> …` limited to the allow-list (read-only by default) |
+
+**REST** returns the same tools as JSON, for scripts:
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" http://loadbox:8080/api/ops/tools
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"container": "amps", "tail": 50, "grep": "ERROR"}' http://loadbox:8080/api/ops/tools/container_logs
+```
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://loadbox:8080/api/ops/tools/perfmon_status `
+  -Headers @{Authorization="Bearer $token"} -ContentType application/json -Body "{}"
+```
+
+A call answers `{"ok": true, "text": "...", "data": {...}}`, or HTTP 400
+`{"ok": false, "error": "..."}`.
+
+**Security model.** The ops API runs commands for remote callers, so it is
+fenced in on the server side, whatever the client asks:
+
+* Off unless `enabled = yes`, and it won't start without a token of 16 or
+  more characters. Every call needs `Authorization: Bearer <token>`, checked
+  in constant time; the dashboard's `web_auth` is separate. Requests carrying
+  a browser `Origin` header are refused, so web pages can't reach the API.
+* The file tools read only below `log_paths`. Symlinks are resolved first,
+  so a link pointing outside is refused. Inside containers, only fixed
+  read-only commands run (`find`, `tail`, `grep` via `exec`), and only below
+  `container_log_paths`.
+* The `podman` proxy never uses a shell, so each argument stays a literal
+  string. It runs only allow-listed subcommands (`podman_allow`, read-only
+  by default, plus `podman_allow_extra`). It refuses global options that
+  re-point the CLI (`--url`, `--root`, `--connection`, …) and `logs
+  --follow`, forces `stats --no-stream`, and kills commands that exceed
+  `command_timeout` (60 s) or `max_output_kb` (1 MB). At most four commands
+  run at once.
+* `inspect_container` leaves out environment variables unless asked, and
+  then masks secret-looking values (`*PASSWORD*`, `*TOKEN*`, `*KEY*`, …).
+* Every call (time, client IP, tool, arguments, result) is appended to
+  `<output_dir>/ops-audit.log`.
+* Commands run as the account that runs perfmon. Rootless Podman then sees
+  that account's containers; for rootful containers, set
+  `docker_cmd = sudo podman` or run perfmon as root.
+* Be deliberate with `podman_allow_extra`. `restart`, `stop` and `start` are
+  reasonable. `exec` runs arbitrary commands in containers, and `run` (for
+  example with `-v /:/host`) is root on the host under rootful Podman.
+* To rotate the token: `./perfmon.sh ops-token --rotate`, restart `web`, and
+  re-run `claude mcp add` on the desktop.
+
+## 6. What is recorded
 
 Each run is a directory of CSV files. They open directly in Excel, pandas or
 anything else.
@@ -338,7 +448,7 @@ Definitions:
     that rate. Zoom to the steady-state phase of a test for a meaningful
     figure.
 
-## 6. JVM notes
+## 7. JVM notes
 
 * Heap and GC data come from `/tmp/hsperfdata_<user>/<pid>` inside the
   container, read from the host via `/proc/<pid>/root`. The format is the same in every
@@ -362,7 +472,7 @@ Definitions:
   after each GC means retained objects. The summary's **RSS Δ** column shows
   growth over the range in view.
 
-## 7. No Python on the box?
+## 8. No Python on the box?
 
 Run perfmon itself in a container. It needs the host's PID, network and cgroup
 namespaces, and the Docker socket:
@@ -380,16 +490,19 @@ The host's `docker` binary is a static Go binary, but it needs a glibc at
 least as new as the one it was built against. Use a recent base image.
 (`--cgroupns` requires Docker 20.10+.)
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 | symptom | fix |
 |---------|-----|
 | `/usr/bin/env: 'bash\r': No such file or directory` or `$'\r': command not found` | the script got Windows line endings on the way: `sed -i 's/\r$//' perfmon.sh` (see [Deploy](#1-deploy)) |
+| `claude mcp list` shows perfmon as failed | on the Linux box run `./perfmon.sh ops-info`: is the API enabled, is a token set, and is `web` running? From the desktop, check the port is reachable (firewall), or use the SSH tunnel |
+| ops API answers 401 | wrong or old token. After `ops-token --rotate`, restart `web` and re-run `claude mcp add` with the new token |
+| ops API answers 404 on `/mcp` | `[ops] enabled` is not `yes`, or `web` was started before you enabled it (restart it) |
 | `./perfmon.sh: Permission denied` | the executable bit was lost (e.g. unzipped on Windows): `chmod +x perfmon.sh`, or run `bash perfmon.sh ...` |
 | `container discovery failed: permission denied` | add the account to the `docker` group, run with `sudo`, or set `docker_cmd = sudo docker` |
 | a process is missing in `discover` | check its name with `docker top <container>`. `exe` must match the executable exactly. Use `process` for command-line text |
 | container rows but no process rows | the process regex didn't match. Try `process = .*` and narrow down |
-| JVM heap shows `no hsperfdata` | see [JVM notes](#6-jvm-notes) |
+| JVM heap shows `no hsperfdata` | see [JVM notes](#7-jvm-notes) |
 | page loads, charts empty | no recording yet. `./perfmon.sh start test` (the dashboard auto-follows) |
 | cannot reach `:8080` from the desktop | firewall: use the SSH tunnel above, or open the port (`sudo firewall-cmd --add-port=8080/tcp`) |
 | browser slow on multi-hour runs | record with `-i 2`..`-i 5`, or make a smaller report with `report --resample 10s` |
@@ -397,7 +510,7 @@ least as new as the one it was built against. Use a recent base image.
 | a disk folder shows no rows | it doesn't exist (see `discover` / `recorder.log`) or isn't a directory |
 | podman | `docker_cmd = podman`; rootless containers: run perfmon as their owner. See [RHEL 9 / RHEL 10 and Podman](#rhel-9--rhel-10-and-podman) |
 
-## 9. How it works
+## 10. How it works
 
 ```
  discover (every 10 s)                 sample (every interval)
@@ -408,6 +521,9 @@ least as new as the one it was built against. Use a recent base image.
  [target] rules → tracked processes    /proc/<pid>/root/tmp/hsperfdata_*/<nspid> → jvm.csv
                                        /proc/stat, meminfo, net/dev → host.csv
                                        statvfs(/logs, /apps) + background du-walk → disks.csv
+
+ ops API (optional, same port):  POST /mcp (MCP) and /api/ops/tools/* (REST) → perfmon/ops.py
+                                 tools: metrics from the run CSVs, log files, podman (allow-listed)
 ```
 
 The web server (`perfmon/server.py`) is a small read-only HTTP server. The

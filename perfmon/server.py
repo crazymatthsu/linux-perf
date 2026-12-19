@@ -1,7 +1,14 @@
-"""Read-only web dashboard: serves the UI and tails the run CSV files.
+"""Web dashboard (read-only) plus the optional, token-protected ops API.
 
 The browser asks for each CSV from a byte offset, so live updates only move
-the new rows. Nothing here writes to disk or runs commands.
+the new rows; the dashboard never writes to disk or runs commands. When
+[ops] is enabled the same server also answers:
+
+    POST /mcp                     MCP (streamable HTTP) for Claude Code
+    GET  /api/ops/tools           REST: list the tools
+    POST /api/ops/tools/<name>    REST: call a tool with a JSON object body
+
+Both need "Authorization: Bearer <token>"; see perfmon/ops.py for the rules.
 """
 
 import base64
@@ -12,6 +19,7 @@ import os
 import re
 import socket
 import socketserver
+import ssl
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -68,12 +76,32 @@ class _Server(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def handle_error(self, request, client_address):
+        # failed TLS handshakes, scanners and dropped connections: not worth a traceback
+        import sys as _sys
+        if isinstance(_sys.exc_info()[1], (ssl.SSLError, ConnectionError, socket.timeout, OSError)):
+            return
+        HTTPServer.handle_error(self, request, client_address)
+
+
+MAX_BODY = 1024 * 1024
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "perfmon"
     sys_version = ""
+    timeout = 300            # idle socket timeout: a stalled client cannot hold a thread forever
     data_dir = None
     auth = None
+    ops = None               # perfmon.ops.Ops when [ops] is enabled
+    mcp = None
+    ops_token = None
+
+    def setup(self):
+        if isinstance(self.request, ssl.SSLSocket):
+            self.request.settimeout(30)
+            self.request.do_handshake()   # in this thread, not in the accept loop
+        BaseHTTPRequestHandler.setup(self)
 
     def log_message(self, fmt, *args):
         if args and str(args[1])[:1] in ("4", "5"):
@@ -116,11 +144,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    def do_POST(self):
+        path = unquote(urlparse(self.path).path)
+        if _is_ops(path):
+            return self._ops("POST", path)
+        self._send(405, "method not allowed", headers={"Allow": "GET, HEAD"})
+
+    def do_DELETE(self):
+        path = unquote(urlparse(self.path).path)
+        if _is_ops(path):
+            return self._ops("DELETE", path)
+        self._send(405, "method not allowed", headers={"Allow": "GET, HEAD"})
+
     def do_GET(self):
-        if not self._authorized():
-            return
         url = urlparse(self.path)
         path = unquote(url.path)
+        if _is_ops(path):
+            return self._ops("GET", path)
+        if not self._authorized():
+            return
         query = parse_qs(url.query)
         try:
             if path in ("/", "/index.html"):
@@ -142,8 +184,81 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _json(self, obj):
-        self._send(200, json.dumps(obj), "application/json")
+    def _json(self, obj, code=200, headers=None):
+        self._send(code, json.dumps(obj), "application/json", headers)
+
+    # ------------------------------------------------------------------ ops API
+    def _ops(self, method, path):
+        try:
+            if self.ops is None:
+                return self._send(404, "not found (the ops API is disabled: [ops] enabled = no)")
+            if self.headers.get("Origin"):
+                return self._json({"error": "browser requests are not accepted"}, 403)
+            given = self.headers.get("Authorization", "")
+            if not (given.startswith("Bearer ") and
+                    hmac.compare_digest(given[7:].strip().encode(), self.ops_token.encode())):
+                return self._json({"error": "missing or wrong bearer token"}, 401,
+                                  {"WWW-Authenticate": 'Bearer realm="perfmon"'})
+            client = self.client_address[0]
+            if path == "/mcp":
+                if method != "POST":
+                    return self._send(405, "this MCP endpoint only takes POST", headers={"Allow": "POST"})
+                body = self._body()
+                if body is None:
+                    return
+                status, obj = self.mcp.handle_body(body, client)
+                if obj is None:
+                    return self._send(202, b"")
+                return self._json(obj, status)
+            if path in ("/api/ops/tools", "/api/ops/tools/"):
+                if method != "GET":
+                    return self._send(405, "use GET", headers={"Allow": "GET"})
+                return self._json({"tools": [t.spec() for t in self.ops.tools.values()]})
+            m = re.match(r"^/api/ops/tools/([a-z_]+)$", path)
+            if m:
+                if method != "POST":
+                    return self._send(405, "use POST with a JSON object body", headers={"Allow": "POST"})
+                if m.group(1) not in self.ops.tools:
+                    return self._json({"ok": False, "error": "unknown tool: %s" % m.group(1)}, 404)
+                body = self._body()
+                if body is None:
+                    return
+                try:
+                    args = json.loads(body.decode("utf-8")) if body.strip() else {}
+                except (ValueError, UnicodeDecodeError):
+                    return self._json({"ok": False, "error": "body must be a JSON object"}, 400)
+                if not isinstance(args, dict):
+                    return self._json({"ok": False, "error": "body must be a JSON object"}, 400)
+                text, data, is_error = self.ops.call(m.group(1), args, client=client, transport="rest")
+                if is_error:
+                    return self._json({"ok": False, "error": text[len("error: "):] if text.startswith("error: ")
+                                       else text}, 400)
+                return self._json({"ok": True, "text": text, "data": data})
+            return self._json({"error": "not found"}, 404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _body(self):
+        try:
+            length = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._send(411, "Content-Length required")
+            return None
+        if length > MAX_BODY:
+            # Read (and drop) what the client is still sending, so it gets the 413
+            # instead of a broken pipe; past 16 MB just hang up.
+            left = min(length, 16 * MAX_BODY)
+            while left > 0:
+                chunk = self.rfile.read(min(65536, left))
+                if not chunk:
+                    break
+                left -= len(chunk)
+            self.close_connection = True
+            self._send(413, "request body too large (max %d bytes)" % MAX_BODY, headers={"Connection": "close"})
+            return None
+        return self.rfile.read(length)
 
     def _run_file(self, run_dir, name, ext, query):
         if ext == "json" and name == "meta":
@@ -196,22 +311,66 @@ def _addresses():
     return sorted(ips)
 
 
-def serve(cfg, bind="0.0.0.0", port=8080, auth=None):
+def _is_ops(path):
+    return path == "/mcp" or path == "/api/ops" or path.startswith("/api/ops/")
+
+
+def setup_ops(cfg):
+    """Configure the ops API on Handler; returns the token, or None when disabled."""
+    Handler.ops = Handler.mcp = Handler.ops_token = None
+    if not cfg.ops.enabled:
+        return None
+    token = cfg.ops.token()
+    if not token or len(token) < 16:
+        raise SystemExit("[ops] is enabled but no token (of 16+ characters) is set. Create one with:\n"
+                         "    ./perfmon.sh ops-token\n"
+                         "(it is written to %s; or set $PERFMON_OPS_TOKEN)" % cfg.ops.token_file)
+    if not os.environ.get("PERFMON_OPS_TOKEN") and cfg.ops.token_file and \
+            os.stat(cfg.ops.token_file).st_mode & 0o077:
+        print("  warning: %s is readable by other users; run: chmod 600 %s"
+              % (cfg.ops.token_file, cfg.ops.token_file))
+    from .mcp import McpEndpoint
+    from .ops import Ops
+    Handler.ops = Ops(cfg)
+    Handler.mcp = McpEndpoint(Handler.ops)
+    Handler.ops_token = token
+    return token
+
+
+def make_server(cfg, bind, port, auth=None):
     Handler.data_dir = cfg.output_dir
     Handler.auth = auth
+    setup_ops(cfg)
     httpd = _Server((bind, port), Handler)
+    tls = bool(cfg.ops.tls_cert and cfg.ops.tls_key)
+    if tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cfg.ops.tls_cert, cfg.ops.tls_key)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True, do_handshake_on_connect=False)
+    return httpd, tls
+
+
+def serve(cfg, bind="0.0.0.0", port=8080, auth=None):
+    httpd, tls = make_server(cfg, bind, port, auth)
+    scheme = "https" if tls else "http"
     host = socket.gethostname()
     print("perfmon dashboard serving %s" % cfg.output_dir)
     if bind in ("0.0.0.0", ""):
-        print("  open from your desktop:  http://%s:%d/" % (host, port))
+        print("  open from your desktop:  %s://%s:%d/" % (scheme, host, port))
         for ip in _addresses():
-            print("                           http://%s:%d/" % (ip, port))
+            print("                           %s://%s:%d/" % (scheme, ip, port))
     else:
-        print("  listening on http://%s:%d/" % (bind, port))
-    print("  blocked by a firewall? tunnel it:  ssh -L %d:localhost:%d <user>@%s  then open http://localhost:%d/"
-          % (port, port, host, port))
+        print("  listening on %s://%s:%d/" % (scheme, bind, port))
+    print("  blocked by a firewall? tunnel it:  ssh -L %d:localhost:%d <user>@%s  then open %s://localhost:%d/"
+          % (port, port, host, scheme, port))
     if auth:
         print("  basic auth enabled (user: %s)" % auth.split(":", 1)[0])
+    if Handler.ops is not None:
+        print("  ops API enabled: MCP at %s://%s:%d/mcp, REST at /api/ops/tools (bearer token required)"
+              % (scheme, host, port))
+        print("  connect Claude Code:  ./perfmon.sh ops-info")
+        if not tls:
+            print("  note: plain HTTP - use an SSH tunnel or set [ops] tls_cert/tls_key on untrusted networks")
     sys.stdout.flush()
     try:
         httpd.serve_forever()

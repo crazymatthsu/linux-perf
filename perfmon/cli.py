@@ -257,6 +257,78 @@ def cmd_serve(args):
     return 0
 
 
+def cmd_ops_token(args):
+    import secrets
+    cfg = load_config(args)
+    path = cfg.ops.token_file
+    if not path:
+        raise SystemExit("[ops] token_file is empty; set it, or use $PERFMON_OPS_TOKEN")
+    if os.path.exists(path) and not args.rotate:
+        print("token file exists: %s  (use --rotate to replace it)" % path)
+    else:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_urlsafe(32) + "\n")
+        os.chmod(path, 0o600)
+        print("new token written to %s (readable only by %s)" % (path, _user()))
+        if not cfg.ops.enabled:
+            print("next: set  enabled = yes  in the [ops] section of %s, then restart: ./perfmon.sh web-stop && "
+                  "./perfmon.sh web" % (cfg.path or "perfmon.conf"))
+        else:
+            print("restart the dashboard to use it: ./perfmon.sh web-stop && ./perfmon.sh web")
+    print("")
+    return cmd_ops_info(args)
+
+
+def _user():
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError):
+        return "this user"
+
+
+def cmd_ops_info(args):
+    import socket
+    from .ops import Ops
+    cfg = load_config(args)
+    o = cfg.ops
+    token = o.token()
+    scheme = "https" if (o.tls_cert and o.tls_key) else "http"
+    host = socket.gethostname()
+    port = getattr(args, "port", None) or cfg.web_port
+    print("ops API : %s" % ("ENABLED" if o.enabled else "disabled - set  enabled = yes  in [ops]"))
+    print("token   : %s" % ("set (%s)" % ("$PERFMON_OPS_TOKEN" if os.environ.get("PERFMON_OPS_TOKEN") else o.token_file)
+                            if token else "missing - run ./perfmon.sh ops-token"))
+    print("TLS     : %s" % ("on (%s)" % o.tls_cert if scheme == "https" else
+                            "off - use an SSH tunnel, or set tls_cert / tls_key"))
+    for p in o.log_paths:
+        print("logs    : %s%s" % (p, "" if os.path.isdir(p) else "   (does not exist yet)"))
+    print("in containers: %s" % (", ".join(o.container_log_paths) or "disabled"))
+    ops = Ops(cfg)
+    print("podman  : %s  allowed: %s" % (" ".join(ops.cli), ", ".join(sorted(ops.allow))))
+    print("audit   : %s" % os.path.join(cfg.output_dir, "ops-audit.log"))
+    if not token:
+        return 0
+    url = "%s://%s:%d/mcp" % (scheme, host, port)
+    print("")
+    print("Connect Claude Code (Windows PowerShell / cmd, or any OS):")
+    print('  claude mcp add --transport http perfmon %s --header "Authorization: Bearer %s"' % (url, token))
+    print("")
+    print("Through an SSH tunnel instead (no open port, encrypted): keep this running on the desktop")
+    print("  ssh -N -L %d:localhost:%d %s@%s" % (port, port, _user(), host))
+    print('  claude mcp add --transport http perfmon %s://localhost:%d/mcp --header "Authorization: Bearer %s"'
+          % (scheme, port, token))
+    print("")
+    print("REST from scripts:")
+    print('  curl -s -H "Authorization: Bearer %s" %s://%s:%d/api/ops/tools' % (token, scheme, host, port))
+    print('  Invoke-RestMethod -Method Post -Uri %s://%s:%d/api/ops/tools/perfmon_status '
+          '-Headers @{Authorization="Bearer %s"} -ContentType application/json -Body "{}"'
+          % (scheme, host, port, token))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="perfmon", description="Record and chart CPU / memory / JVM "
                                  "metrics of Docker containers and the processes inside them.")
@@ -294,6 +366,14 @@ def main(argv=None):
     p = sub.add_parser("summary", help="print avg / p95 / max per process and container")
     p.add_argument("run", nargs="?", help="run id/name/path (default: latest)")
     p.set_defaults(func=cmd_summary)
+
+    p = sub.add_parser("ops-token", help="create the bearer token for the remote ops API (MCP / REST)")
+    p.add_argument("--rotate", action="store_true", help="replace an existing token")
+    p.set_defaults(func=cmd_ops_token)
+
+    p = sub.add_parser("ops-info", help="show ops API settings and how to connect Claude Code")
+    p.add_argument("--port", type=int, help="port the dashboard listens on (default from config)")
+    p.set_defaults(func=cmd_ops_info)
 
     p = sub.add_parser("report", help="write a self-contained HTML report (open it anywhere)")
     p.add_argument("run", nargs="?", help="run id/name/path (default: latest)")

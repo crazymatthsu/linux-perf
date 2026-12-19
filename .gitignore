@@ -28,3 +28,7 @@ data/
 .state/
 __pycache__/
 *.pyc
+
+# ops API bearer token (secret)
+ops.token
+*.token

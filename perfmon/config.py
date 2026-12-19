@@ -22,6 +22,21 @@ DEFAULTS = {
     "web_auth": "",
 }
 
+# [ops]: remote access for Claude Code (MCP) and scripts (REST). Off by default.
+OPS_DEFAULTS = {
+    "enabled": "no",
+    "token_file": "ops.token",
+    "log_paths": "/logs",
+    "container_log_paths": "/logs, /var/log",
+    "container_cmd": "",
+    "podman_allow": None,          # filled from ops.DEFAULT_PODMAN_ALLOW
+    "podman_allow_extra": "",
+    "command_timeout": "60",
+    "max_output_kb": "1024",
+    "tls_cert": "",
+    "tls_key": "",
+}
+
 # Used when the config has no [target ...] sections: every process in every
 # running container, minus init/shell wrappers that only add noise.
 DEFAULT_TARGET = {
@@ -113,6 +128,7 @@ class Config(object):
         self.web_bind = g["web_bind"]
         self.web_port = int(g["web_port"])
         self.web_auth = g["web_auth"].strip() or None
+        self.ops = OpsConfig(cp["ops"] if cp.has_section("ops") else {}, base, cp.BOOLEAN_STATES)
         self.targets = []
         for sec in cp.sections():
             m = re.match(r"^target\s+(\S.*)$", sec)
@@ -131,6 +147,43 @@ class Config(object):
         if not 0.2 <= v <= 3600:
             raise ValueError("interval must be between 0.2 and 3600 seconds, got %g" % v)
         self.interval = v
+
+
+def _words(text):
+    """'ps, image ls ,logs' -> ['ps', 'image ls', 'logs']"""
+    return [" ".join(w.split()) for w in (text or "").replace("\n", ",").split(",") if w.strip()]
+
+
+class OpsConfig(object):
+    def __init__(self, sec, base, booleans):
+        from .ops import DEFAULT_PODMAN_ALLOW
+        g = dict(OPS_DEFAULTS)
+        g.update(sec)
+        self.enabled = booleans.get(str(g["enabled"]).strip().lower(), False)
+        tf = os.path.expanduser(g["token_file"].strip())
+        self.token_file = os.path.normpath(os.path.join(base, tf)) if tf else None
+        self.log_paths = parse_paths(g["log_paths"])
+        self.container_log_paths = [os.path.normpath(p) for p in _words(g["container_log_paths"])]
+        for p in self.container_log_paths:
+            if not p.startswith("/"):
+                raise ValueError("[ops] container_log_paths must be absolute: %s" % p)
+        self.container_cmd = g["container_cmd"].split()
+        self.podman_allow = _words(g["podman_allow"] if g["podman_allow"] is not None else DEFAULT_PODMAN_ALLOW)
+        self.podman_allow_extra = _words(g["podman_allow_extra"])
+        self.command_timeout = max(1, min(3600, int(g["command_timeout"])))
+        self.max_output_kb = max(16, min(65536, int(g["max_output_kb"])))
+        self.tls_cert = os.path.join(base, os.path.expanduser(g["tls_cert"].strip())) if g["tls_cert"].strip() else None
+        self.tls_key = os.path.join(base, os.path.expanduser(g["tls_key"].strip())) if g["tls_key"].strip() else None
+
+    def token(self):
+        """The bearer token: $PERFMON_OPS_TOKEN, else the first line of token_file."""
+        env = os.environ.get("PERFMON_OPS_TOKEN", "").strip()
+        if env:
+            return env
+        if self.token_file and os.path.exists(self.token_file):
+            with open(self.token_file) as f:
+                return f.readline().strip() or None
+        return None
 
 
 def find_default(script_dir):
