@@ -333,7 +333,8 @@ class ProxyTest(unittest.TestCase):
         self.assertFalse(err)
         self.assertEqual(argv_log(self.d)[-1], ["ps", "-a"])
         for bad in (["restart", "amps"], ["exec", "amps", "sh"], ["rm", "-f", "amps"], ["image", "rm", "x"],
-                    ["system", "prune", "-f"], ["container", "restart", "amps"]):
+                    ["system", "prune", "-f"], ["container", "restart", "amps"], ["inspect", "amps"],
+                    ["container", "inspect", "amps"], ["image", "inspect", "x"]):
             text, _, err = self.run_args(*bad)
             self.assertTrue(err, bad)
             self.assertIn("not allowed", text)
@@ -349,11 +350,19 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(argv_log(self.d), [])
 
     def test_arguments_are_not_shell_interpreted(self):
-        _, data, _ = self.run_args("inspect", "amps; touch /tmp/pwned", "$(id)")
-        self.assertEqual(argv_log(self.d)[-1], ["inspect", "amps; touch /tmp/pwned", "$(id)"])
+        _, data, _ = self.run_args("top", "amps; touch /tmp/pwned", "$(id)")
+        self.assertEqual(argv_log(self.d)[-1], ["top", "amps; touch /tmp/pwned", "$(id)"])
         self.assertFalse(os.path.exists("/tmp/pwned"))
         text, _, err = self.ops.call("podman", {"args": "ps -a"})
         self.assertTrue(err)
+
+    def test_raw_inspect_points_to_masked_tool(self):
+        text, _, err = self.run_args("inspect", "amps")
+        self.assertTrue(err)
+        self.assertIn("inspect_container", text)
+        d, logs, ops = make_env(self, "podman_allow_extra = inspect\n")    # admin opt-in still works
+        _, _, err = ops.call("podman", {"args": ["inspect", "amps"]})
+        self.assertFalse(err)
 
     def test_stats_never_streams(self):
         self.run_args("stats", "--format", "{{.Name}}")

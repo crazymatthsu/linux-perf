@@ -49,9 +49,11 @@ GLOBAL_FLAGS = {
 GROUPS = {"image", "pod", "volume", "network", "system", "container", "machine", "secret",
           "manifest", "generate", "kube", "healthcheck", "artifact", "farm", "quadlet"}
 
-DEFAULT_PODMAN_ALLOW = ("ps, logs, inspect, stats, top, port, images, image ls, image inspect, "
-                        "version, info, pod ps, pod inspect, pod stats, volume ls, volume inspect, "
-                        "network ls, network inspect, system df")
+# Read-only by default. Not "inspect" / "image inspect": their raw output carries containers'
+# environment variables (passwords, tokens) - the inspect_container tool masks those.
+DEFAULT_PODMAN_ALLOW = ("ps, logs, stats, top, port, images, image ls, version, info, pod ps, "
+                        "pod inspect, pod stats, volume ls, volume inspect, network ls, network inspect, "
+                        "system df")
 
 
 class ToolError(Exception):
@@ -850,6 +852,9 @@ class Ops(object):
         sub1 = argv[0]
         sub2 = "%s %s" % (argv[0], argv[1]) if len(argv) > 1 else None
         if sub1 not in self.allow and sub2 not in self.allow:
+            if sub1 in ("inspect", "container") and (sub1 == "inspect" or sub2 == "container inspect"):
+                raise ToolError("raw inspect output includes environment secrets, so it is not allowed by "
+                                "default: use the inspect_container tool (masks secrets)")
             raise ToolError("subcommand %r is not allowed. Allowed: %s. An administrator can add more with "
                             "[ops] podman_allow_extra." % (sub2 if sub1 in GROUPS and sub2 else sub1,
                                                            ", ".join(sorted(self.allow))))

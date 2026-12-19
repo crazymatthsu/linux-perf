@@ -372,7 +372,9 @@ fenced in on the server side, whatever the client asks:
   `container_log_paths`.
 * The `podman` proxy never uses a shell, so each argument stays a literal
   string. It runs only allow-listed subcommands (`podman_allow`, read-only
-  by default, plus `podman_allow_extra`). It refuses global options that
+  by default, plus `podman_allow_extra`). Raw `inspect` is not in the
+  default list because its output includes environment secrets; use
+  `inspect_container`, which masks them. It refuses global options that
   re-point the CLI (`--url`, `--root`, `--connection`, …) and `logs
   --follow`, forces `stats --no-stream`, and kills commands that exceed
   `command_timeout` (60 s) or `max_output_kb` (1 MB). At most four commands

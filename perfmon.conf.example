@@ -51,8 +51,10 @@ container_log_paths = /logs, /var/log
 ; container CLI for the tools and the proxy (default: docker_cmd above)
 container_cmd =
 ; podman subcommands the proxy may run. The default is read-only:
-;   ps, logs, inspect, stats, top, port, images, image ls, image inspect, version, info,
-;   pod ps, pod inspect, pod stats, volume ls, volume inspect, network ls, network inspect, system df
+;   ps, logs, stats, top, port, images, image ls, version, info, pod ps, pod inspect,
+;   pod stats, volume ls, volume inspect, network ls, network inspect, system df
+; (raw "inspect" is left out because it shows environment secrets; the
+;  inspect_container tool masks them)
 ;podman_allow =
 ; state-changing subcommands to allow as well, e.g. restart, stop, start
 ; (careful: exec = arbitrary commands in containers; run -v /:/host = root on the host)
